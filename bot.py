@@ -98,15 +98,19 @@ async def cmd_start(message: Message) -> None:
     }
     await ensure_user(user)
     if WEBAPP_URL:
+        autoria_url = "https://tnc-wallet.onrender.com/app/garage/"
         keyboard = ReplyKeyboardMarkup(
-            keyboard=[[KeyboardButton(text="🚀 Открыть TOKENS Wallet", web_app=WebAppInfo(url=WEBAPP_URL))]],
+            keyboard=[
+                [KeyboardButton(text="🚗 AUTORIA · Гараж и маркет", web_app=WebAppInfo(url=autoria_url))],
+                [KeyboardButton(text="💼 Открыть TOKENS Wallet", web_app=WebAppInfo(url=WEBAPP_URL))],
+            ],
             resize_keyboard=True,
             is_persistent=True,
         )
         await message.answer(
-            "Добро пожаловать в <b>TOKENS</b>!\n\n"
-            "Это демонстрационный внутренний кошелёк TOKENS / TNC. Балансы не являются реальной криптовалютой и не работают в блокчейне.\n\n"
-            "Открой приложение, чтобы создать PIN и посмотреть кошелёк.",
+            "Добро пожаловать!\n\n"
+            "<b>AUTORIA</b> — автомобильная коллекция в этом же боте: гараж, автосалон и маркет игроков открываются внутри одного Mini App.\n\n"
+            "<b>TOKENS Wallet</b> остаётся доступен отдельной кнопкой. Старый кошелёк и его данные сохранены.",
             reply_markup=keyboard,
         )
     else:
