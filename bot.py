@@ -233,10 +233,14 @@ async def api_user(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "error": "Internal error"}, status=500)
 
 
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "service": "autoria-telegram-bot"})
+
+
 async def start_web() -> web.AppRunner:
     app = web.Application()
-    app.router.add_get("/", lambda request: web.json_response({"ok": True, "service": "autoria-telegram-bot"}))
-    app.router.add_get("/health", lambda request: web.json_response({"ok": True}))
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
     app.router.add_post("/api/user", api_user)
     webapp_dir = Path(__file__).resolve().parent / "webapp"
     if webapp_dir.exists():
