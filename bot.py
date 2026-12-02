@@ -1,131 +1,195 @@
-                VALUES(?,?,?,?,?,?,?)
-            """, (sender_id, recipient_id, currency, float(amount), "transfer", "Внутренний перевод", utc_now()))
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
-    return {"success": True, "amount": money(amount), "currency": currency, "to": recipient["wallet_address"]}
+import asyncio
+import logging
+import os
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+import aiosqlite
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    KeyboardButton,
+    MenuButtonWebApp,
+    Message,
+    ReplyKeyboardMarkup,
+    WebAppInfo,
+)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
+DB_PATH = Path(__file__).resolve().parent / "tokens.db"
+DEFAULT_AUTORIA_URL = "https://tnc-wallet.onrender.com"
+AUTORIA_URL = (os.getenv("AUTORIA_URL") or os.getenv("WEBAPP_URL") or DEFAULT_AUTORIA_URL).strip().rstrip("/")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("autoria.bot")
+
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+)
+dp = Dispatcher()
+db: aiosqlite.Connection | None = None
 
 
-async def api_send(request: web.Request) -> web.Response:
-    telegram_user, _ = await authenticated_request(request, require_session=True)
-    body = await request.json()
-    amount = decimal_value(body.get("amount"))
-    currency = str(body.get("currency", "TNC")).upper()
-    address = str(body.get("to_address") or body.get("to") or "")
-    result = await perform_transfer(int(telegram_user["id"]), address, amount, currency)
-    return web.json_response(result)
+def normalize_base_url(value: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme != "https" or not parts.netloc:
+        raise ValueError("AUTORIA_URL must be a valid HTTPS URL")
+    path = parts.path.rstrip("/")
+    for suffix in ("/app/garage", "/app", "/webapp"):
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
+            break
+    return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
 
 
-async def api_swap(request: web.Request) -> web.Response:
-    # The project currently has no declared exchange rate. Do not fabricate one
-    # or silently mint assets. This endpoint is intentionally disabled.
-    await authenticated_request(request, require_session=True)
-    raise web.HTTPNotImplemented(text="Внутренний обмен пока не настроен. Средства не списаны.")
+BASE_URL = normalize_base_url(AUTORIA_URL)
 
 
-async def api_options(request: web.Request) -> web.Response:
-    return web.Response(status=204)
+def app_url(view: str = "home") -> str:
+    if view == "market":
+        return BASE_URL + "/app/market/"
+    if view == "race":
+        return BASE_URL + "/app/race/"
+    if view == "catalog":
+        return BASE_URL + "/app/garage/?view=catalog"
+    if view == "profile":
+        return BASE_URL + "/app/garage/?view=profile"
+    return BASE_URL + "/app/garage/"
 
 
-@web.middleware
-async def cors_middleware(request: web.Request, handler):
-    origin = request.headers.get("Origin")
-    if request.method == "OPTIONS":
-        response = web.Response(status=204)
-    else:
-        try:
-            response = await handler(request)
-        except web.HTTPException as exc:
-            response = exc
-    if origin and (origin in API_ALLOWED_ORIGINS or origin == request.scheme + "://" + request.host):
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Wallet-Session, X-Telegram-Init-Data"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    return response
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🚘 ОТКРЫТЬ ГАРАЖ", web_app=WebAppInfo(url=app_url()))],
+            [
+                KeyboardButton(text="🏎 АВТОСАЛОН", web_app=WebAppInfo(url=app_url("catalog"))),
+                KeyboardButton(text="⇄ РЫНОК", web_app=WebAppInfo(url=app_url("market"))),
+            ],
+            [
+                KeyboardButton(text="🏁 ГОНКИ", web_app=WebAppInfo(url=app_url("race"))),
+                KeyboardButton(text="👤 ПРОФИЛЬ", web_app=WebAppInfo(url=app_url("profile"))),
+            ],
+            [KeyboardButton(text="ℹ️ ПОМОЩЬ")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Открой AUTORIA на весь экран",
+    )
 
 
-async def serve_webapp(request: web.Request) -> web.StreamResponse:
-    path = Path(__file__).resolve().parent / "webapp" / "index.html"
-    if not path.is_file():
-        return web.Response(
-            text="TOKENS Mini App: файл webapp/index.html не найден. Загрузите index.html в папку webapp.",
-            content_type="text/plain", status=200,
+async def init_db() -> None:
+    global db
+    db = await aiosqlite.connect(DB_PATH)
+    db.row_factory = aiosqlite.Row
+    # Keep the existing table and balances intact; only ensure a compatible schema exists.
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0,
+            balance_tnc REAL DEFAULT 0,
+            captcha_passed INTEGER DEFAULT 0
         )
-    return web.FileResponse(path)
+    """)
+    await db.commit()
+    logger.info("AUTORIA bot database ready")
 
 
-def build_web_app() -> web.Application:
-    app = web.Application(middlewares=[cors_middleware], client_max_size=64 * 1024)
-    app.router.add_get("/health", lambda request: web.json_response({"ok": True, "service": "TOKENS"}))
-    app.router.add_get("/webapp/", serve_webapp)
-    app.router.add_get("/webapp/index.html", serve_webapp)
-    app.router.add_post("/api/pin/status", api_pin_status)
-    app.router.add_post("/api/pin/setup", api_pin_setup)
-    app.router.add_post("/api/pin/verify", api_pin_verify)
-    app.router.add_post("/api/user", api_user)
-    app.router.add_post("/api/send", api_send)
-    app.router.add_post("/api/transfer", api_send)
-    app.router.add_post("/api/swap", api_swap)
-    app.router.add_route("OPTIONS", "/{tail:.*}", api_options)
-    webapp_dir = Path(__file__).resolve().parent / "webapp"
-    webapp_dir.mkdir(parents=True, exist_ok=True)
-    # Keep static serving enabled for assets (the explicit index routes above
-    # take precedence for the main document).
-    app.router.add_static("/webapp/", str(webapp_dir), show_index=True, name="webapp-static")
-    return app
+async def ensure_user(message: Message) -> None:
+    if db is None or message.from_user is None:
+        return
+    await db.execute(
+        "INSERT OR IGNORE INTO users (user_id) VALUES (?)",
+        (message.from_user.id,),
+    )
+    await db.commit()
 
 
-async def start_web_server() -> web.AppRunner:
-    app = build_web_app()
-    runner = web.AppRunner(app, access_log=log)
-    await runner.setup()
-    site = web.TCPSite(runner, HOST, PORT)
-    await site.start()
-    log.info("HTTP server listening on %s:%s", HOST, PORT)
-    return runner
+async def show_home(message: Message, greeting: bool = True) -> None:
+    await ensure_user(message)
+    first_name = (message.from_user.first_name or "коллекционер") if message.from_user else "коллекционер"
+    greeting_line = f"Привет, {first_name}!" if greeting else "ТВОЙ АВТОМОБИЛЬНЫЙ МИР"
+    await message.answer(
+        f"<b>{greeting_line}</b>\n\n"
+        "<b>AUTORIA — THE AUTOMOTIVE COLLECTION</b>\n"
+        "Собирай автомобильные легенды, изучай модели, выполняй квесты "
+        "и запускай гонки прямо в Telegram.\n\n"
+        "Нажми большую кнопку ниже — приложение откроется на весь экран.",
+        reply_markup=main_keyboard(),
+    )
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    if message.from_user is None:
-        return
-    user = {
-        "id": message.from_user.id,
-        "username": message.from_user.username,
-        "first_name": message.from_user.first_name,
-    }
-    await ensure_user(user)
-    if WEBAPP_URL:
-        autoria_url = "https://tnc-wallet.onrender.com/app/garage/"
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[
-                [KeyboardButton(text="🚗 AUTORIA · Гараж и маркет", web_app=WebAppInfo(url=autoria_url))],
-                [KeyboardButton(text="💼 Открыть TOKENS Wallet", web_app=WebAppInfo(url=WEBAPP_URL))],
-            ],
-            resize_keyboard=True,
-            is_persistent=True,
-        )
-        await message.answer(
-            "Добро пожаловать!\n\n"
-            "<b>AUTORIA</b> — автомобильная коллекция в этом же боте: гараж, автосалон и маркет игроков открываются внутри одного Mini App.\n\n"
-            "<b>TOKENS Wallet</b> остаётся доступен отдельной кнопкой. Старый кошелёк и его данные сохранены.",
-            reply_markup=keyboard,
-        )
-    else:
-        await message.answer("Задайте WEBAPP_URL в переменных окружения.")
+async def start_handler(message: Message) -> None:
+    await show_home(message)
+
+
+@dp.message(Command("menu"))
+async def menu_handler(message: Message) -> None:
+    await show_home(message, greeting=False)
+
+
+@dp.message(Command("help"))
+@dp.message(F.text == "ℹ️ ПОМОЩЬ")
+async def help_handler(message: Message) -> None:
+    await message.answer(
+        "<b>AUTORIA · ПОМОЩЬ</b>\n\n"
+        "🚘 Гараж — твоя коллекция и ежедневные задания.\n"
+        "🏎 Автосалон — каталог автомобильных моделей.\n"
+        "⇄ Рынок — предложения и обмены.\n"
+        "🏁 Гонки — браузерный аркадный режим.\n"
+        "👤 Профиль — прогресс коллекционера.\n\n"
+        "Команды: /start, /menu, /help.",
+        reply_markup=main_keyboard(),
+    )
+
+
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "service": "autoria-telegram-bot"})
+
+
+async def start_web_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app, access_log=logger)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info("Health server listening on port %s", PORT)
+    return runner
 
 
 async def main() -> None:
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+        raise RuntimeError("BOT_TOKEN is not configured")
     await init_db()
     runner = await start_web_server()
     try:
-        assert bot is not None
-        await dp.start_polling(bot, close_bot_session=False)
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="AUTORIA",
+                    web_app=WebAppInfo(url=app_url()),
+                )
+            )
+        except Exception:
+            logger.exception("Could not set Telegram app menu button; reply keyboard remains available")
+        logger.info("Starting AUTORIA Telegram bot")
+        await dp.start_polling(bot)
     finally:
         await runner.cleanup()
-        if bot is not None:
-            await bot.session.close()
+        if db is not None:
+            await db.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
