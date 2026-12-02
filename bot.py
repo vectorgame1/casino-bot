@@ -39,15 +39,24 @@ db: aiosqlite.Connection | None = None
 
 
 def normalize_base_url(value: str) -> str:
-    parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.netloc:
-        raise ValueError("AUTORIA_URL must be a valid HTTPS URL")
+    # Render environment variables are sometimes entered without the URL scheme.
+    # Normalize those safely, and never crash the bot process on a bad optional value.
+    candidate = (value or "").strip().rstrip("/")
+    if not candidate:
+        candidate = DEFAULT_AUTORIA_URL
+    if "://" not in candidate:
+        candidate = "https://" + candidate.lstrip("/")
+    parts = urlsplit(candidate)
+    if not parts.netloc or parts.scheme not in ("http", "https"):
+        logger.error("Invalid AUTORIA_URL=%r; falling back to default AUTORIA URL", value)
+        parts = urlsplit(DEFAULT_AUTORIA_URL)
     path = parts.path.rstrip("/")
     for suffix in ("/app/garage", "/app", "/webapp"):
         if path.endswith(suffix):
             path = path[:-len(suffix)]
             break
-    return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+    # Telegram Mini App URLs must use HTTPS.
+    return urlunsplit(("https", parts.netloc, path, "", "")).rstrip("/")
 
 
 BASE_URL = normalize_base_url(AUTORIA_URL)
